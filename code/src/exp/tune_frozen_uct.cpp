@@ -1,0 +1,178 @@
+#include "env/frozen_lake_env.h"
+
+#include "algorithms/uct/q4uct_decision_node.h"
+#include "algorithms/uct/q4uct_manager.h"
+#include "algorithms/uct/uct_decision_node.h"
+#include "algorithms/uct/uct_manager.h"
+
+#include "mc_eval.h"
+#include "mcts.h"
+#include "mcts_env_context.h"
+
+#include <fstream>
+#include <functional>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+using namespace std;
+
+namespace {
+    struct Candidate {
+        string algo;
+        string config;
+        function<pair<shared_ptr<mcts::MctsManager>, shared_ptr<mcts::MctsDNode>>(
+            shared_ptr<mcts::MctsEnv> env,
+            shared_ptr<const mcts::State> init_state,
+            int max_depth,
+            int seed)> make;
+    };
+
+    struct EvalStats {
+        double mean;
+        double stddev;
+    };
+
+    static EvalStats evaluate_tree(
+        shared_ptr<const mcts::MctsEnv> env,
+        shared_ptr<const mcts::MctsDNode> root,
+        int horizon,
+        int rollouts,
+        int threads,
+        int seed)
+    {
+        mcts::RandManager eval_rng(seed);
+        mcts::EvalPolicy policy(root, env, eval_rng);
+        mcts::MCEvaluator evaluator(env, policy, horizon, eval_rng);
+        evaluator.run_rollouts(rollouts, threads);
+        return {evaluator.get_mean_return(), evaluator.get_stddev_return()};
+    }
+
+    static vector<string> frozenlake_map() {
+    //     return {
+    //     "FHFFFH",   // hàng 0
+    //     "HFFHFF",   // hàng 1
+    //     "FFSFHF",   // hàng 2: S ở trung tâm (cột 2)
+    //     "FFFFHG",   // hàng 3
+    //     "FFHFHF",   // hàng 4
+    //     "HFFFFF"    // hàng 5
+    // };
+    return {
+        "FFFHFFF",  // hàng 0
+        "HHFHFHH",  // hàng 1
+        "HHFHFFF",  // hàng 2
+        "HHFSFHF",  // hàng 3: S ở chính giữa (cột 3)
+        "HFFFFHF",  // hàng 4
+        "HFFHFHF",  // hàng 5
+        "HFFHFFG"   // hàng 6
+    };
+    }
+
+    static vector<Candidate> build_candidates() {
+        vector<Candidate> cands;
+
+        for (double c : {0.001,0.005,0.01,0.05,0.1,0.15}) {
+            for (double eps : {0.05}) {
+                string cfg = "c=" + to_string(c) + ",eps=" + to_string(eps);
+                cands.push_back({"UCT", cfg, [c, eps](auto env, auto init_state, int max_depth, int seed) {
+                    mcts::UctManagerArgs args(env);
+                    args.max_depth = max_depth;
+                    args.mcts_mode = false;
+                    args.c = c;
+                    args.epsilon_exploration = eps;
+                    args.seed = seed;
+                    auto mgr = make_shared<mcts::UctManager>(args);
+                    auto root = make_shared<mcts::UctDNode>(mgr, init_state, 0, 0);
+                    return make_pair(static_pointer_cast<mcts::MctsManager>(mgr), static_pointer_cast<mcts::MctsDNode>(root));
+                }});
+            }
+        }
+
+        for (double c1 : {0.001,0.01,0.05,0.1,0.2}) {
+            for (double c2 : {0.1,0.3,0.5,0.7,1.0,1.5,2.0,2.5,3.0}) {
+                string cfg = "c1=" + to_string(c1) + ",c2=" + to_string(c2) + ",eps=0.050000";
+                cands.push_back({"Q4UCT", cfg, [c1, c2](auto env, auto init_state, int max_depth, int seed) {
+                    mcts::Q4UctManagerArgs args(env);
+                    args.max_depth = max_depth;
+                    args.mcts_mode = false;
+                    args.c1 = c1;
+                    args.c2 = c2;
+                    args.epsilon_exploration = 0.0;
+                    args.seed = seed;
+                    auto mgr = make_shared<mcts::Q4UctManager>(args);
+                    auto root = make_shared<mcts::Q4UctDNode>(mgr, init_state, 0, 0);
+                    return make_pair(static_pointer_cast<mcts::MctsManager>(mgr), static_pointer_cast<mcts::MctsDNode>(root));
+                }});
+            }
+        }
+
+        return cands;
+    }
+}
+
+int main(int argc, char** argv) {
+    (void)argc; (void)argv;
+
+    const int horizon = 30;
+    const int total_trials = 70000;
+    const int eval_rollouts = 200;
+    const int runs = 20;
+    const int threads = 4;
+    const int base_seed = 7878;
+    const double gamma = 0.97;
+    const double p = 0.7;
+
+    auto env = make_shared<mcts::exp::FrozenLakeEnv>(frozenlake_map(), horizon, gamma, p);
+    auto init_state = env->get_initial_state_itfc();
+    auto candidates = build_candidates();
+
+    ofstream out("tune_frozen_uct.csv", ios::out | ios::trunc);
+    out << "env,algorithm,config,run,mc_mean,mc_stddev\n";
+
+    struct Aggregate { double sum = 0.0; int count = 0; };
+    unordered_map<string, unordered_map<string, Aggregate>> agg;
+
+    cout << "[tune] FrozenLake (UCT/Q4UCT only), horizon=" << horizon
+         << ", trials=" << total_trials << ", gamma=" << gamma << ", p=" << p << "\n";
+
+    for (const auto& cand : candidates) {
+        for (int run = 0; run < runs; ++run) {
+            int seed = base_seed + 1000 * run + (int)hash<string>{}(cand.algo + cand.config) % 997;
+            auto [mgr, root] = cand.make(env, init_state, horizon, seed);
+            auto pool = make_unique<mcts::MctsPool>(mgr, root, threads);
+            pool->run_trials(total_trials, numeric_limits<double>::max(), true);
+
+            auto stats = evaluate_tree(env, root, horizon, eval_rollouts, threads, seed + 777);
+            out << "frozenlake," << cand.algo << "," << cand.config << "," << run
+                << "," << stats.mean << "," << stats.stddev << "\n";
+
+            auto& a = agg[cand.algo][cand.config];
+            a.sum += stats.mean;
+            a.count += 1;
+        }
+        cout << "  done " << cand.algo << " cfg=" << cand.config << "\n";
+    }
+
+    cout << "\nBest configs (avg over runs per config):\n";
+    cout << fixed << setprecision(4);
+    for (const auto& [algo, cfg_map] : agg) {
+        double best_avg = -numeric_limits<double>::infinity();
+        string best_cfg;
+        for (const auto& [cfg, a] : cfg_map) {
+            double avg = (a.count > 0) ? (a.sum / a.count) : -numeric_limits<double>::infinity();
+            if (avg > best_avg) {
+                best_avg = avg;
+                best_cfg = cfg;
+            }
+        }
+        cout << "  " << algo << " -> avg=" << best_avg << " cfg=" << best_cfg << "\n";
+    }
+
+    cout << "Results written to tune_frozen_uct.csv\n";
+    return 0;
+}
